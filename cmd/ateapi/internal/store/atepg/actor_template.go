@@ -73,20 +73,28 @@ func (p *Persistence) UpdateActorTemplate(ctx context.Context, templateRef resou
 	if err := precondition.ValidateRequired(); err != nil {
 		return nil, err
 	}
-	return p.updateActorTemplate(ctx, templateRef, precondition, mutate, false)
+	return updateActorTemplate(ctx, p.pool, templateRef, precondition, mutate, false)
 }
 
 func (p *Persistence) MarkActorTemplateForDeletion(ctx context.Context, templateRef resources.ActorTemplateRef, precondition store.Precondition, mutate func(*ateapi.ActorTemplate) error) (*ateapi.ActorTemplate, error) {
-	return p.updateActorTemplate(ctx, templateRef, precondition, mutate, true)
+	var marked *ateapi.ActorTemplate
+	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		var err error
+		marked, err = updateActorTemplate(ctx, tx, templateRef, precondition, mutate, true)
+		return err
+	})
+	return marked, err
 }
 
-func (p *Persistence) updateActorTemplate(ctx context.Context, templateRef resources.ActorTemplateRef, precondition store.Precondition, mutate func(*ateapi.ActorTemplate) error, markForDeletion bool) (*ateapi.ActorTemplate, error) {
+func updateActorTemplate(ctx context.Context, db querier, templateRef resources.ActorTemplateRef, precondition store.Precondition, mutate func(*ateapi.ActorTemplate) error, markForDeletion bool) (*ateapi.ActorTemplate, error) {
 	var currentUID string
 	var currentVersion int64
 	var currentBytes []byte
-	if err := p.pool.QueryRow(ctx, `
-			SELECT uid, version, proto FROM actor_templates
-			WHERE atespace = $1 AND name = $2`, templateRef.Atespace, templateRef.Name).Scan(&currentUID, &currentVersion, &currentBytes); err != nil {
+	query := `SELECT uid, version, proto FROM actor_templates WHERE atespace = $1 AND name = $2`
+	if markForDeletion {
+		query += " FOR UPDATE"
+	}
+	if err := db.QueryRow(ctx, query, templateRef.Atespace, templateRef.Name).Scan(&currentUID, &currentVersion, &currentBytes); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
@@ -117,7 +125,7 @@ func (p *Persistence) updateActorTemplate(ctx context.Context, templateRef resou
 	if err != nil {
 		return nil, fmt.Errorf("marshaling actor template: %w", err)
 	}
-	commandTag, err := p.pool.Exec(ctx, `
+	commandTag, err := db.Exec(ctx, `
 			UPDATE actor_templates SET version = $1, proto = $2
 			WHERE atespace = $3 AND name = $4 AND uid = $5 AND version = $6`,
 		dbTemplate.GetMetadata().GetVersion(), updatedBytes, templateRef.Atespace, templateRef.Name, currentUID, currentVersion)

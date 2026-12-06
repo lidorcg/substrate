@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -29,8 +30,10 @@ import (
 	"go.ate.dev/substrate/internal/objectstoreplugin/objectstoreplugintest"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/resources"
+	"go.ate.dev/substrate/internal/volume"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
+	storagev1 "k8s.io/api/storage/v1"
 )
 
 // validActorTemplate returns the smallest template that passes create
@@ -508,5 +511,130 @@ func TestUpdateActorTemplateMetadata(t *testing.T) {
 		if _, err := impl.MarkActorTemplateForDeletion(ctx, ref, store.Precondition{UID: updated.GetMetadata().GetUid(), Version: updated.GetMetadata().GetVersion()}, mutate); apierror.Code(err) != codes.Internal {
 			t.Errorf("MarkActorTemplateForDeletion mutating %s: error = %v, want an Internal error", name, err)
 		}
+	}
+}
+
+type brokenGoldenVolume struct {
+	volume.VolumePluginControlPlane
+	entered chan struct{}
+	unblock chan struct{}
+}
+
+func (v *brokenGoldenVolume) CreateVolume(ctx context.Context, _ volume.CreateVolumeRequest) (volume.CreateVolumeResponse, error) {
+	select {
+	case v.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-v.unblock:
+		return volume.CreateVolumeResponse{}, fmt.Errorf("mount.nfs: No such file or directory")
+	case <-ctx.Done():
+		return volume.CreateVolumeResponse{}, ctx.Err()
+	}
+}
+
+func (*brokenGoldenVolume) DeleteVolume(context.Context, string) error { return nil }
+
+func TestTemplateDeleteMarksWhileGoldenLeaseIsHeld(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	persistence := newTestPersistence(t)
+	tmpl, err := persistence.CreateActorTemplate(ctx, &ateapi.ActorTemplate{
+		Metadata:       &ateapi.ResourceMetadata{Atespace: "team-a", Name: "tmpl"},
+		SnapshotConfig: &ateapi.SnapshotConfig{StorageLocation: "gs://ate-snapshots/team-a/"},
+		Volumes: []*ateapi.Volume{{Name: "workspace", External: &ateapi.ExternalVolumeSource{
+			Template: &ateapi.ExternalVolumeTemplate{StorageClassName: "nfs"},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := resources.ActorTemplateRefFromActorTemplate(tmpl)
+	guard := store.DeletePreconditions{UID: tmpl.GetMetadata().GetUid()}
+	goldenRef := resources.ActorRef{Atespace: ref.Atespace, Name: guard.UID}
+	storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: goldenRef.Atespace, Name: goldenRef.Name},
+		ActorTemplate: ref.ToObjectRef(),
+		Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED, ExternalVolumes: &ateapi.ExternalVolumes{
+			Volumes: []*ateapi.ExternalVolumeStatus{{Name: "workspace", VolumeType: "test-nfs"}},
+		}},
+	})
+	plugin := &brokenGoldenVolume{entered: make(chan struct{}, 1), unblock: make(chan struct{})}
+	workflow, _ := newFinalizeWorkflow(persistence)
+	workflow.pluginRegistry = &mockPluginRegistry{plugins: map[string]volume.VolumePluginControlPlane{"test-nfs": plugin}}
+	workflow.storageClassLister = &fakeStorageClassLister{storageClasses: map[string]*storagev1.StorageClass{"nfs": {Provisioner: "test-nfs"}}}
+	svc := &RPCService{impl: newServiceImpl(persistence, nil), actorWorkflow: workflow}
+	reconciler := NewActorTemplateReconciler(persistence, svc, 0)
+	done := make(chan struct{})
+	var reconcileErr error
+	go func() {
+		defer close(done)
+		_, reconcileErr = reconciler.reconcileOne(ctx, ref)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-plugin.entered:
+	case <-ctx.Done():
+		t.Fatal("golden resume did not reach CreateVolumes")
+	}
+	if _, err := workflow.DeleteActorTemplate(ctx, ref, guard); apierror.Code(err) != codes.Aborted {
+		t.Fatalf("DeleteActorTemplate with occupied lease = %v, want Aborted", err)
+	}
+	marked, err := persistence.GetActorTemplate(ctx, ref)
+	if err != nil || marked.GetMetadata().GetDeleteTime() == nil {
+		t.Fatalf("DeleteActorTemplate did not mark the template while reconcile held the lease: %v", err)
+	}
+	close(plugin.unblock)
+	<-done
+	if reconcileErr == nil || !strings.Contains(reconcileErr.Error(), "mount.nfs") {
+		t.Fatalf("golden resume = %v, want mount failure", reconcileErr)
+	}
+
+	restarted := NewActorTemplateReconciler(persistence, svc, 0)
+	if _, err := restarted.reconcileOne(ctx, ref); err != nil {
+		t.Fatalf("queued reconcile of a marked template: %v", err)
+	}
+	select {
+	case <-plugin.entered:
+		t.Fatal("marked template attempted another golden resume")
+	default:
+	}
+	if _, err := workflow.DeleteActorTemplate(ctx, ref, guard); err != nil {
+		t.Fatalf("retry of marked template delete: %v", err)
+	}
+	if _, err := persistence.GetActor(ctx, goldenRef); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("golden actor after retry = %v, want not found", err)
+	}
+	if _, err := persistence.GetActorTemplate(ctx, ref); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("template after retry = %v, want not found", err)
+	}
+}
+
+// busyTemplateStore isolates the workflow's ordering from its persistence.
+type busyTemplateStore struct {
+	store.Interface
+	marked bool
+}
+
+func (s *busyTemplateStore) AcquireLease(context.Context, string) (*store.Lease, error) {
+	return nil, store.ErrLeaseConflict
+}
+
+func (s *busyTemplateStore) MarkActorTemplateForDeletion(_ context.Context, _ resources.ActorTemplateRef, _ store.DeletePreconditions, _ func(*ateapi.ActorTemplate) error) (*ateapi.ActorTemplate, error) {
+	s.marked = true
+	return &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "uid"}}, nil
+}
+
+func TestTemplateDeletePersistsIntentBeforeLeaseConflict(t *testing.T) {
+	p := &busyTemplateStore{}
+	workflow, _ := newFinalizeWorkflow(p)
+	if _, err := workflow.DeleteActorTemplate(t.Context(), resources.ActorTemplateRef{Atespace: "team-a", Name: "tmpl"}, store.DeletePreconditions{UID: "uid"}); apierror.Code(err) != codes.Aborted {
+		t.Fatalf("DeleteActorTemplate = %v, want Aborted", err)
+	}
+	if !p.marked {
+		t.Fatal("delete intent did not reach storage before the lease conflict")
 	}
 }

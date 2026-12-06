@@ -32,17 +32,27 @@ import (
 // the row for a retry to rediscover them by.
 func (w *ActorWorkflow) DeleteActorTemplate(ctx context.Context, templateRef resources.ActorTemplateRef, precondition store.Precondition) (*ateapi.ActorTemplate, error) {
 	ctx = preview.ContextWithOptIn(ctx)
-	// Serializes against the reconciler, which creates the golden actor and
-	// tag under the same lease.
+	// Record intent even if the reconciler is still holding its lease.
+	marked, err := w.ensureTemplateMarkedForDeletion(ctx, templateRef, precondition)
+	if err != nil {
+		return nil, err
+	}
+
 	ctx, lease, err := acquireLease(ctx, w.store, "lease:actortemplate:"+templateRef.Atespace+":"+templateRef.Name, "ActorTemplate "+templateRef.String())
 	if err != nil {
 		return nil, err
 	}
 	defer lease.Close()
 
-	tmpl, err := w.ensureTemplateMarkedForDeletion(ctx, templateRef, precondition)
+	tmpl, err := w.store.GetActorTemplate(ctx, templateRef)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, apierror.NotFound("ActorTemplate %s not found", templateRef)
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("while refreshing marked ActorTemplate: %w", err)
+	}
+	if tmpl.GetMetadata().GetUid() != marked.GetMetadata().GetUid() || tmpl.GetMetadata().GetDeleteTime() == nil {
+		return nil, apierror.Aborted("ActorTemplate %s changed after delete was marked", templateRef)
 	}
 
 	// Both are named after the template's UID, in the template's atespace.

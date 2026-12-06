@@ -40,6 +40,8 @@ const (
 	// draining the template work queue.
 	DefaultTemplateReconcilerWorkers = 5
 
+	templatePassTimeout = 4 * time.Minute
+
 	// goldenSnapshotWarmup is the default wall-clock delay between resuming
 	// the golden actor and taking its snapshot, for templates without a
 	// wakeup probe on every container.
@@ -137,7 +139,7 @@ func (r *ActorTemplateReconciler) resync(ctx context.Context) {
 			return
 		}
 		for _, tmpl := range page.Items {
-			if tmpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+			if tmpl.GetMetadata().GetDeleteTime() != nil || tmpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
 				continue
 			}
 			ref := resources.ActorTemplateRefFromActorTemplate(tmpl)
@@ -189,6 +191,16 @@ func (r *ActorTemplateReconciler) processNextWorkItem(ctx context.Context) bool 
 // reentrant. A positive requeueAfter asks the caller to revisit the template
 // once its snapshot deadline (or a transitional actor state) passes.
 func (r *ActorTemplateReconciler) reconcileOne(ctx context.Context, ref resources.ActorTemplateRef) (requeueAfter time.Duration, err error) {
+	ctx, cancel := context.WithTimeout(ctx, templatePassTimeout)
+	defer cancel()
+
+	tmpl, err := r.persistence.GetActorTemplate(ctx, ref)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && tmpl.GetMetadata().GetDeleteTime() != nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
 	lease, err := r.persistence.AcquireLease(ctx, "lease:actortemplate:"+ref.Atespace+":"+ref.Name)
 	if err != nil {
 		if errors.Is(err, store.ErrLeaseConflict) {
@@ -200,7 +212,7 @@ func (r *ActorTemplateReconciler) reconcileOne(ctx context.Context, ref resource
 	defer lease.Close()
 	ctx = lease.Context()
 
-	tmpl, err := r.persistence.GetActorTemplate(ctx, ref)
+	tmpl, err = r.persistence.GetActorTemplate(ctx, ref)
 	if err != nil {
 		// Template was deleted after we enqueued the work item.
 		if errors.Is(err, store.ErrNotFound) {
@@ -399,6 +411,9 @@ func (r *ActorTemplateReconciler) saveGoldenTag(ctx context.Context, tmpl *ateap
 func (r *ActorTemplateReconciler) checkpoint(ctx context.Context, observed *ateapi.ActorTemplate, mutate func(*ateapi.GoldenSnapshotStatus)) (*ateapi.ActorTemplate, error) {
 	ref := resources.ActorTemplateRefFromActorTemplate(observed)
 	updated, err := r.persistence.UpdateActorTemplate(ctx, ref, store.PreconditionFrom(observed), func(dbTemplate *ateapi.ActorTemplate) error {
+		if dbTemplate.GetMetadata().GetDeleteTime() != nil {
+			return fmt.Errorf("actor template is being deleted")
+		}
 		if goldenSnapshotDone(dbTemplate.GetStatus().GetGoldenSnapshotStatus()) {
 			return fmt.Errorf("actor template reached a terminal golden snapshot state concurrently")
 		}
