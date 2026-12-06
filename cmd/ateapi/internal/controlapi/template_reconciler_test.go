@@ -37,6 +37,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"k8s.io/client-go/util/workqueue"
 )
 
 // fakeTemplateStore is an in-memory templateReconcilerStore.
@@ -593,10 +594,11 @@ func TestReconcileOne(t *testing.T) {
 			wantRequeueMax: 7 * time.Second,
 		},
 		{
-			name:     "lease conflict yields without error",
+			name:     "lease conflict requests backoff",
 			template: testTemplate(),
 			leaseErr: store.ErrLeaseConflict,
 			control:  &fakeGoldenControl{},
+			wantErr:  true,
 		},
 		{
 			name:     "lease error propagates",
@@ -1140,6 +1142,86 @@ func TestResync_QueuesOnlyActionableTemplates(t *testing.T) {
 				t.Errorf("%s queued = %v, want %v", tt.name, queued[ref], tt.wantQueued)
 			}
 		})
+	}
+}
+
+// pauseTemplateLease lets resync run while a worker is acquiring a real lease.
+type pauseTemplateLease struct {
+	templateReconcilerStore
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (s *pauseTemplateLease) AcquireLease(ctx context.Context, key string) (*store.Lease, error) {
+	close(s.entered)
+	select {
+	case <-s.proceed:
+		return s.templateReconcilerStore.AcquireLease(ctx, key)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestTemplateBackoffSurvivesLeaseConflictAndResync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	persistence := newTestPersistence(t)
+	storetest.MustCreateAtespace(t, ctx, persistence, testAtespace)
+	tmpl, err := persistence.CreateActorTemplate(ctx, testTemplate())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := resources.ActorTemplateRefFromActorTemplate(tmpl)
+	lease, err := persistence.AcquireLease(ctx, "lease:actortemplate:"+ref.Atespace+":"+ref.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	st := &pauseTemplateLease{templateReconcilerStore: persistence, entered: make(chan struct{}), proceed: make(chan struct{})}
+	r := newTestTemplateReconciler(t, st, &fakeGoldenControl{})
+	r.queue.ShutDown()
+	limiter := workqueue.NewTypedItemExponentialFailureRateLimiter[resources.ActorTemplateRef](time.Hour, 2*time.Hour)
+	r.queue = workqueue.NewTypedRateLimitingQueue(limiter)
+	defer r.queue.ShutDown()
+	// Make the count nonzero before the busy lease, as after a prior CSI error.
+	limiter.When(ref)
+	r.resync(ctx)
+	if r.queue.Len() != 1 {
+		t.Fatalf("new template not queued: length %d", r.queue.Len())
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.processNextWorkItem(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-st.entered:
+	case <-ctx.Done():
+		t.Fatal("worker did not attempt to acquire the lease")
+	}
+	r.resync(ctx)
+	close(st.proceed)
+	<-done
+	if got := r.queue.NumRequeues(ref); got != 2 {
+		t.Errorf("lease conflict lost retry history: got %d requeues, want 2", got)
+	}
+	r.resync(ctx)
+	if got := r.queue.Len(); got != 0 {
+		t.Errorf("resync bypassed the retry delay: queue length %d, want 0", got)
+	}
+	other := testTemplate(func(tmpl *ateapi.ActorTemplate) { tmpl.Metadata.Name = "unrelated" })
+	if _, err := persistence.CreateActorTemplate(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	r.resync(ctx)
+	if got := r.queue.Len(); got != 1 {
+		t.Fatalf("resync must enqueue only the unrelated template: got %d items", got)
+	}
+	got, quit := r.queue.Get()
+	defer r.queue.Done(got)
+	if quit || got.Name != "unrelated" {
+		t.Errorf("resync queued %v, want unrelated template", got)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -94,6 +95,11 @@ type ActorTemplateReconciler struct {
 	queue          workqueue.TypedRateLimitingInterface[resources.ActorTemplateRef]
 	resyncInterval time.Duration
 	workers        int
+
+	// A resync must not add dirty work while a pass runs or bypass a delay
+	// already scheduled by the worker. Keep membership until the pass settles.
+	scheduledMu sync.Mutex
+	scheduled   map[resources.ActorTemplateRef]struct{}
 }
 
 // NewActorTemplateReconciler constructs a reconciler for stored ActorTemplates.
@@ -110,6 +116,7 @@ func NewActorTemplateReconciler(persistence templateReconcilerStore, control gol
 		control:        control,
 		resyncInterval: resyncInterval,
 		workers:        workers,
+		scheduled:      make(map[resources.ActorTemplateRef]struct{}),
 		// Create rate-limiting queue with exponential backoff
 		queue: workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[resources.ActorTemplateRef]()),
 	}, nil
@@ -146,8 +153,9 @@ func (r *ActorTemplateReconciler) resync(ctx context.Context) {
 			if goldenSnapshotDone(tmpl.GetStatus().GetGoldenSnapshotStatus()) {
 				slog.DebugContext(ctx, "Skipping actor template with terminal golden snapshot status", slog.String("ActorTemplate", ref.String()))
 			} else {
-				r.queue.Add(ref)
-				slog.InfoContext(ctx, "Added actor template to work queue", slog.String("ActorTemplate", ref.String()))
+				if r.enqueueTemplate(ref) {
+					slog.InfoContext(ctx, "Added actor template to work queue", slog.String("ActorTemplate", ref.String()))
+				}
 			}
 		}
 		if page.NextPageToken == "" {
@@ -155,6 +163,17 @@ func (r *ActorTemplateReconciler) resync(ctx context.Context) {
 		}
 		pageToken = page.NextPageToken
 	}
+}
+
+func (r *ActorTemplateReconciler) enqueueTemplate(ref resources.ActorTemplateRef) bool {
+	r.scheduledMu.Lock()
+	defer r.scheduledMu.Unlock()
+	if _, scheduled := r.scheduled[ref]; scheduled {
+		return false
+	}
+	r.scheduled[ref] = struct{}{}
+	r.queue.Add(ref)
+	return true
 }
 
 func (r *ActorTemplateReconciler) runWorker(ctx context.Context) {
@@ -167,19 +186,33 @@ func (r *ActorTemplateReconciler) processNextWorkItem(ctx context.Context) bool 
 	if quit {
 		return false
 	}
-	defer r.queue.Done(ref)
+	settled := false
+	defer func() {
+		r.scheduledMu.Lock()
+		defer r.scheduledMu.Unlock()
+		r.queue.Done(ref)
+		if settled {
+			delete(r.scheduled, ref)
+		}
+	}()
 
 	requeueAfter, err := r.reconcileOne(ctx, ref)
 	if err != nil {
-		slog.ErrorContext(ctx, "Failed to reconcile actor template, requeueing",
-			slog.Any("template", ref),
-			slog.Any("err", err))
+		if errors.Is(err, store.ErrLeaseConflict) {
+			slog.DebugContext(ctx, "Actor template lease occupied, requeueing", slog.Any("template", ref))
+		} else {
+			slog.ErrorContext(ctx, "Failed to reconcile actor template, requeueing",
+				slog.Any("template", ref),
+				slog.Any("err", err))
+		}
 		r.queue.AddRateLimited(ref)
 		return true
 	}
 	r.queue.Forget(ref)
 	if requeueAfter > 0 {
 		r.queue.AddAfter(ref, requeueAfter)
+	} else {
+		settled = true
 	}
 	return true
 }
@@ -203,10 +236,8 @@ func (r *ActorTemplateReconciler) reconcileOne(ctx context.Context, ref resource
 	}
 	lease, err := r.persistence.AcquireLease(ctx, "lease:actortemplate:"+ref.Atespace+":"+ref.Name)
 	if err != nil {
-		if errors.Is(err, store.ErrLeaseConflict) {
-			// Another replica owns this template for now.
-			return 0, nil
-		}
+		// An occupied lease is a retry, not a successful pass. The worker
+		// must keep the per-item backoff from any previous failure.
 		return 0, fmt.Errorf("while acquiring lease: %w", err)
 	}
 	defer lease.Close()

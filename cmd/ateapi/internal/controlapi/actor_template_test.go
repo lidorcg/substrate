@@ -33,7 +33,6 @@ import (
 	"go.ate.dev/substrate/internal/volume"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
-	storagev1 "k8s.io/api/storage/v1"
 )
 
 // validActorTemplate returns the smallest template that passes create
@@ -539,32 +538,40 @@ func TestTemplateDeleteMarksWhileGoldenLeaseIsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	persistence := newTestPersistence(t)
+	if _, err := persistence.CreateCSIDriver(ctx, &ateapi.CsiDriver{
+		Metadata: &ateapi.ResourceMetadata{Name: "csi-nfs"}, DriverName: "test-nfs",
+	}); err != nil {
+		t.Fatalf("CreateCSIDriver: %v", err)
+	}
+	if _, err := persistence.CreateExternalVolumeClass(ctx, &ateapi.ExternalVolumeClass{
+		Metadata: &ateapi.ResourceMetadata{Name: "nfs"},
+		Csi:      &ateapi.CsiExternalVolumeClass{CsiDriver: &ateapi.ObjectRef{Name: "csi-nfs"}},
+	}); err != nil {
+		t.Fatalf("CreateExternalVolumeClass: %v", err)
+	}
 	tmpl, err := persistence.CreateActorTemplate(ctx, &ateapi.ActorTemplate{
 		Metadata:       &ateapi.ResourceMetadata{Atespace: "team-a", Name: "tmpl"},
 		SnapshotConfig: &ateapi.SnapshotConfig{StorageLocation: "gs://ate-snapshots/team-a/"},
 		Volumes: []*ateapi.Volume{{Name: "workspace", External: &ateapi.ExternalVolumeSource{
-			Template: &ateapi.ExternalVolumeTemplate{StorageClassName: "nfs"},
+			Template: &ateapi.ExternalVolumeTemplate{ExternalVolumeClass: &ateapi.ObjectRef{Name: "nfs"}},
 		}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ref := resources.ActorTemplateRefFromActorTemplate(tmpl)
-	guard := store.DeletePreconditions{UID: tmpl.GetMetadata().GetUid()}
+	guard := store.Precondition{UID: tmpl.GetMetadata().GetUid()}
 	goldenRef := resources.ActorRef{Atespace: ref.Atespace, Name: guard.UID}
 	storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
 		Metadata:      &ateapi.ResourceMetadata{Atespace: goldenRef.Atespace, Name: goldenRef.Name},
 		ActorTemplate: ref.ToObjectRef(),
-		Status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED, ExternalVolumes: &ateapi.ExternalVolumes{
-			Volumes: []*ateapi.ExternalVolumeStatus{{Name: "workspace", VolumeType: "test-nfs"}},
-		}},
+		Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED, ExternalVolumes: []*ateapi.ActorExternalVolume{{Name: "workspace"}}},
 	})
 	plugin := &brokenGoldenVolume{entered: make(chan struct{}, 1), unblock: make(chan struct{})}
 	workflow, _ := newFinalizeWorkflow(persistence)
 	workflow.pluginRegistry = &mockPluginRegistry{plugins: map[string]volume.VolumePluginControlPlane{"test-nfs": plugin}}
-	workflow.storageClassLister = &fakeStorageClassLister{storageClasses: map[string]*storagev1.StorageClass{"nfs": {Provisioner: "test-nfs"}}}
-	svc := &RPCService{impl: newServiceImpl(persistence, nil), actorWorkflow: workflow}
-	reconciler := NewActorTemplateReconciler(persistence, svc, 0)
+	svc := &RPCService{impl: newServiceImpl(persistence, testGates), actorWorkflow: workflow, gates: testGates}
+	reconciler := newTestTemplateReconciler(t, persistence, svc)
 	done := make(chan struct{})
 	var reconcileErr error
 	go func() {
@@ -593,7 +600,7 @@ func TestTemplateDeleteMarksWhileGoldenLeaseIsHeld(t *testing.T) {
 		t.Fatalf("golden resume = %v, want mount failure", reconcileErr)
 	}
 
-	restarted := NewActorTemplateReconciler(persistence, svc, 0)
+	restarted := newTestTemplateReconciler(t, persistence, svc)
 	if _, err := restarted.reconcileOne(ctx, ref); err != nil {
 		t.Fatalf("queued reconcile of a marked template: %v", err)
 	}
@@ -623,7 +630,7 @@ func (s *busyTemplateStore) AcquireLease(context.Context, string) (*store.Lease,
 	return nil, store.ErrLeaseConflict
 }
 
-func (s *busyTemplateStore) MarkActorTemplateForDeletion(_ context.Context, _ resources.ActorTemplateRef, _ store.DeletePreconditions, _ func(*ateapi.ActorTemplate) error) (*ateapi.ActorTemplate, error) {
+func (s *busyTemplateStore) MarkActorTemplateForDeletion(_ context.Context, _ resources.ActorTemplateRef, _ store.Precondition, _ func(*ateapi.ActorTemplate) error) (*ateapi.ActorTemplate, error) {
 	s.marked = true
 	return &ateapi.ActorTemplate{Metadata: &ateapi.ResourceMetadata{Uid: "uid"}}, nil
 }
@@ -631,7 +638,7 @@ func (s *busyTemplateStore) MarkActorTemplateForDeletion(_ context.Context, _ re
 func TestTemplateDeletePersistsIntentBeforeLeaseConflict(t *testing.T) {
 	p := &busyTemplateStore{}
 	workflow, _ := newFinalizeWorkflow(p)
-	if _, err := workflow.DeleteActorTemplate(t.Context(), resources.ActorTemplateRef{Atespace: "team-a", Name: "tmpl"}, store.DeletePreconditions{UID: "uid"}); apierror.Code(err) != codes.Aborted {
+	if _, err := workflow.DeleteActorTemplate(t.Context(), resources.ActorTemplateRef{Atespace: "team-a", Name: "tmpl"}, store.Precondition{UID: "uid"}); apierror.Code(err) != codes.Aborted {
 		t.Fatalf("DeleteActorTemplate = %v, want Aborted", err)
 	}
 	if !p.marked {
